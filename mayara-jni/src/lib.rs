@@ -195,8 +195,16 @@ pub extern "system" fn Java_com_marineyachtradar_mayara_jni_RadarJni_nativeStart
     };
 
     if guard.rt.is_some() {
-        info!("nativeStart called but server is already running");
-        return JNI_FALSE;
+        // Stop the existing server before restarting with new parameters
+        // (e.g. switching from Embedded/Emulator mode to PcapDemo mode).
+        info!("nativeStart: stopping existing server before restart with new parameters");
+        if let Some(tx) = guard.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        // Dropping the runtime blocks until all tasks complete (max ~5s due to graceful shutdown).
+        // This is fine because nativeStart is called via withContext(Dispatchers.IO) in RadarJni.kt.
+        drop(guard.rt.take());
+        info!("nativeStart: existing server stopped, proceeding with restart");
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

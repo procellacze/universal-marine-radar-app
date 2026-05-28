@@ -45,7 +45,10 @@ clap = { version = "4", features = ["derive"] }
 #   – Move src/bin/mayara-server/web.rs into src/lib/server/
 #   – Expose mayara::server::start_android(cli, shutdown_rx)
 # Until then, run_server() in lib.rs uses a minimal axum stub.
-mayara = { path = "../mayara-server", features = ["emulator"] }
+mayara = { path = "../mayara-server", features = ["emulator", "pcap-replay"] }
+
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/keesverruijt/tokio-tungstenite", tag = "v0.26.2-signalapp-v0.27.0"}
 
 [dev-dependencies]
 tokio-test = "0.4"
