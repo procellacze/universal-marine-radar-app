@@ -44,6 +44,26 @@ class SignalKStreamClient(
         private const val CONTROLS_SEGMENT = ".controls."
         private const val TARGETS_SEGMENT = ".targets."
 
+        /** Prefix for AIS vessel contexts (e.g. "vessels.urn:mrn:imo:mmsi:123456789"). */
+        private const val VESSELS_PREFIX = "vessels."
+        /** Own-ship context — never treated as a remote AIS target. */
+        private const val VESSELS_SELF = "vessels.self"
+        /** MMSI URN prefix inside vessel context path. */
+        private const val MMSI_URN_PREFIX = "urn:mrn:imo:mmsi:"
+        /**
+         * Subscription message sent on connect.
+         *
+         * Subscribing to any path switches the server from Subscribe::All to Subscribe::Some
+         * (path-filtered) mode, so we must explicitly re-subscribe to radar controls and
+         * navigation paths or they will stop being delivered.
+         *
+         * - vessels.*    → live AIS vessel updates (path-based AisVesselApi objects)
+         * - radars.*     → all radar control updates for any radar ID (wildcard)
+         * - navigation.* → own-ship navigation data (heading, position, SOG, COG)
+         */
+        private const val AIS_SUBSCRIBE_MSG =
+            "{\"subscribe\":[{\"path\":\"vessels.*\"},{\"path\":\"radars.*\"},{\"path\":\"navigation.*\"}]}"
+
         // SignalK navigation paths (values in SI units: radians, m/s)
         private const val PATH_HEADING_TRUE = "navigation.headingTrue"
         private const val PATH_COG_TRUE = "navigation.courseOverGroundTrue"
@@ -65,6 +85,12 @@ class SignalKStreamClient(
 
         val ws = client.newWebSocket(request, object : WebSocketListener() {
 
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                // Subscribe to AIS vessel deltas. The server ignores this silently if AIS is
+                // unavailable, so it is always safe to send.
+                webSocket.send(AIS_SUBSCRIBE_MSG)
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
                     val controls = parseUpdates(text)
@@ -74,6 +100,7 @@ class SignalKStreamClient(
                         trySend(StreamUpdate.Navigation(nav))
                     }
                     parseTargetUpdates(text).forEach { trySend(it) }
+                    parseAisUpdates(text).forEach { trySend(it) }
                 } catch (_: JSONException) {
                     // Malformed frame — skip silently
                 }
@@ -145,9 +172,17 @@ class SignalKStreamClient(
      * Parse navigation paths from a SignalK delta frame.
      * Returns a [NavigationData] if any navigation values were present, null otherwise.
      * Values are converted from SI units (radians, m/s) to user-friendly units (degrees, knots).
+     *
+     * Frames that carry a [context] field identifying a specific remote vessel (anything other
+     * than the absent / "vessels.self" contexts) are skipped so that AIS vessel heading values
+     * are never mistaken for own-ship heading.
      */
     internal fun parseNavigationUpdate(json: String): NavigationData? {
         val root = JSONObject(json)
+        // If a context field is present and it is NOT the own-ship context, this delta belongs
+        // to a remote AIS vessel — do not parse it as own-ship navigation data.
+        val context = root.optString("context", "")
+        if (context.isNotEmpty() && context != VESSELS_SELF) return null
         val updates = root.optJSONArray("updates") ?: return null
 
         var headingDeg: Float? = null
@@ -263,6 +298,81 @@ class SignalKStreamClient(
     }
 
     /**
+     * Parse AIS vessel updates from a SignalK delta frame (mayara-server format).
+     *
+     * The mayara-server delivers each vessel as a single `values` entry whose path is
+     * `"vessels.{MMSI}"` and whose value is an `AisVesselApi` JSON object:
+     * ```json
+     * { "updates": [{ "values": [{
+     *     "path": "vessels.227334400",
+     *     "value": { "mmsi": "...", "name": "...", "position": {"latitude":…,"longitude":…},
+     *                "heading": 1.23, "cog": 2.34, "sog": 3.5, "status": "Active" }
+     * }] }] }
+     * ```
+     * A vessel whose `status == "Lost"` is emitted with [AisVesselUpdate.isLost] = true
+     * so the repository can evict it from the overlay immediately.
+     */
+    internal fun parseAisUpdates(json: String): List<StreamUpdate.AisVessel> {
+        val root = JSONObject(json)
+        val updates = root.optJSONArray("updates") ?: return emptyList()
+        val result = mutableListOf<StreamUpdate.AisVessel>()
+
+        for (i in 0 until updates.length()) {
+            val update = updates.optJSONObject(i) ?: continue
+            val values = update.optJSONArray("values") ?: continue
+            for (j in 0 until values.length()) {
+                val entry = values.optJSONObject(j) ?: continue
+                val path = entry.optString("path") ?: continue
+
+                // Only handle "vessels.{MMSI}" paths; skip own-ship
+                if (!path.startsWith(VESSELS_PREFIX) || path == VESSELS_SELF) continue
+
+                val pathSuffix = path.removePrefix(VESSELS_PREFIX)
+                val mmsi = if (pathSuffix.startsWith(MMSI_URN_PREFIX)) {
+                    pathSuffix.removePrefix(MMSI_URN_PREFIX)
+                } else {
+                    pathSuffix // bare MMSI in path
+                }
+                if (mmsi.isBlank()) continue
+
+                // Parse the AisVesselApi value object
+                val valueObj = entry.optJSONObject("value") ?: continue
+
+                val nameRaw = valueObj.optString("name", "")
+                val name = if (nameRaw.isNotBlank()) nameRaw else null
+                val posObj = valueObj.optJSONObject("position")
+                val lat = posObj?.optDouble("latitude", Double.NaN)?.takeIf { !it.isNaN() }
+                val lon = posObj?.optDouble("longitude", Double.NaN)?.takeIf { !it.isNaN() }
+                val headingRad = valueObj.optDouble("heading", Double.NaN).takeIf { !it.isNaN() }
+                val cogRad = valueObj.optDouble("cog", Double.NaN).takeIf { !it.isNaN() }
+                val sogMs = valueObj.optDouble("sog", Double.NaN).takeIf { !it.isNaN() }
+                val status = valueObj.optString("status", "Active")
+                val isLost = status.equals("Lost", ignoreCase = true)
+
+                val hasData = name != null || lat != null || cogRad != null ||
+                    sogMs != null || headingRad != null || isLost
+                if (!hasData) continue
+
+                result.add(
+                    StreamUpdate.AisVessel(
+                        mmsi = mmsi,
+                        update = com.marineyachtradar.mayara.data.model.AisVesselUpdate(
+                            name = name,
+                            lat = lat,
+                            lon = lon,
+                            cogRad = cogRad,
+                            sogMs = sogMs,
+                            headingRad = headingRad,
+                            isLost = isLost,
+                        ),
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /**
      * Parse `radars.{radarId}.controls.{controlId}` → Pair(radarId, controlId), or null if
      * the path doesn't match.
      */
@@ -288,6 +398,8 @@ sealed interface StreamUpdate {
     data class Navigation(val data: NavigationData) : StreamUpdate
     /** An ARPA target was created, updated, or deleted ([target] is null when deleted). */
     data class Target(val radarId: String, val targetId: Long, val target: ArpaTarget?) : StreamUpdate
+    /** An AIS vessel delta was received from the SignalK stream. */
+    data class AisVessel(val mmsi: String, val update: com.marineyachtradar.mayara.data.model.AisVesselUpdate) : StreamUpdate
 }
 
 /**

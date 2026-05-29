@@ -103,6 +103,7 @@ fun RadarScreen(
     val orientation = (uiState as? RadarUiState.Connected)?.controls?.orientation ?: RadarOrientation.HEAD_UP
     val spokeGapFill = (uiState as? RadarUiState.Connected)?.controls?.spokeGapFill ?: false
     val targets by viewModel.targets.collectAsState()
+    val aisTargets by viewModel.aisTargets.collectAsState()
     val context = LocalContext.current
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     val panState = remember { RadarPanState() }
@@ -157,6 +158,7 @@ fun RadarScreen(
             panState = panState,
             context = context,
             targets = targets,
+            aisTargets = aisTargets,
         )
     } else {
         LandscapeRadarLayout(
@@ -182,6 +184,7 @@ fun RadarScreen(
             panState = panState,
             context = context,
             targets = targets,
+            aisTargets = aisTargets,
         )
     }
 
@@ -259,6 +262,7 @@ private fun LandscapeRadarLayout(
     panState: RadarPanState,
     context: android.content.Context,
     targets: Map<Long, com.marineyachtradar.mayara.data.model.ArpaTarget> = emptyMap(),
+    aisTargets: Map<String, com.marineyachtradar.mayara.data.model.AisTarget> = emptyMap(),
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         RadarGLView(
@@ -357,6 +361,18 @@ private fun LandscapeRadarLayout(
         }
         TargetOverlayCanvas(
             targets = targets,
+            currentRangeMeters = currentRangeMetersLandscape,
+            headingRotationRad = headingRotationRad,
+            headingRad = headingRad,
+            panX = panState.x,
+            panY = panState.y,
+            zoomLevel = panState.zoom,
+            modifier = Modifier.fillMaxSize(),
+        )
+        AisOverlayCanvas(
+            aisTargets = aisTargets,
+            ownShipLat = navigationData?.latDeg,
+            ownShipLon = navigationData?.lonDeg,
             currentRangeMeters = currentRangeMetersLandscape,
             headingRotationRad = headingRotationRad,
             headingRad = headingRad,
@@ -464,6 +480,7 @@ private fun PortraitRadarLayout(
     panState: RadarPanState,
     context: android.content.Context,
     targets: Map<Long, com.marineyachtradar.mayara.data.model.ArpaTarget> = emptyMap(),
+    aisTargets: Map<String, com.marineyachtradar.mayara.data.model.AisTarget> = emptyMap(),
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         RadarGLView(
@@ -523,6 +540,18 @@ private fun PortraitRadarLayout(
         }
         TargetOverlayCanvas(
             targets = targets,
+            currentRangeMeters = currentRangeMetersPortrait,
+            headingRotationRad = headingRotationRad,
+            headingRad = headingRad,
+            panX = panState.x,
+            panY = panState.y,
+            zoomLevel = panState.zoom,
+            modifier = Modifier.fillMaxSize(),
+        )
+        AisOverlayCanvas(
+            aisTargets = aisTargets,
+            ownShipLat = navigationData?.latDeg,
+            ownShipLon = navigationData?.lonDeg,
             currentRangeMeters = currentRangeMetersPortrait,
             headingRotationRad = headingRotationRad,
             headingRad = headingRad,

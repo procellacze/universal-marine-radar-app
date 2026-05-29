@@ -189,7 +189,7 @@ Improvements
 ## Backlog (Post-MVP)
 
 - [ ] ARPA target tracking overlay
-- [ ] AIS overlay
+- [x] AIS overlay
 - [ ] Tablet landscape layout with floating bottom sheet
 
 ### phase II

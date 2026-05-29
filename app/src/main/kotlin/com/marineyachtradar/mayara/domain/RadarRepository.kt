@@ -5,6 +5,7 @@ import com.marineyachtradar.mayara.data.api.RadarApiClient
 import com.marineyachtradar.mayara.data.api.SignalKStreamClient
 import com.marineyachtradar.mayara.data.api.SpokeWebSocketClient
 import com.marineyachtradar.mayara.data.api.StreamUpdate
+import com.marineyachtradar.mayara.data.model.AisTarget
 import com.marineyachtradar.mayara.data.model.ArpaTarget
 import com.marineyachtradar.mayara.data.model.ColorPalette
 import com.marineyachtradar.mayara.data.model.ControlsState
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlin.math.sqrt
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
@@ -39,6 +41,18 @@ private const val MAX_RETRIES = 10
 
 /** Maximum backoff delay between reconnection attempts (30 seconds). */
 private const val MAX_BACKOFF_MS = 30_000L
+
+/** AIS target staleness threshold: remove targets not updated within 3 minutes. */
+private const val AIS_STALE_MS = 180_000L
+
+/** Interval for the AIS staleness-eviction sweep. */
+private const val AIS_EVICTION_INTERVAL_MS = 30_000L
+
+/** Own-ship echo suppression radius for AIS (75 m). */
+private const val AIS_OWN_SHIP_RADIUS_M = 75.0
+
+/** Approx. metres per degree of latitude (close enough for 75 m proximity filter). */
+private const val METERS_PER_DEG_LAT = 111_320.0
 
 /** Compute exponential backoff delay: 1s, 2s, 4s, 8s, … capped at [MAX_BACKOFF_MS]. */
 private fun retryDelayMs(attempt: Int): Long =
@@ -94,6 +108,7 @@ class RadarRepository(
     private var retryJob: Job? = null
     private var activeStreamJob: Job? = null
     private var activeSpokeJob: Job? = null
+    private var aisEvictionJob: Job? = null
     private var currentRadarId: String? = null
 
     /** All radars discovered during the last successful `getRadars()` call. */
@@ -200,6 +215,7 @@ class RadarRepository(
                 val streamUrl = baseUrl.replace("http://", "ws://")
                     .replace("https://", "wss://") + "/signalk/v1/stream"
                 launchControlStream(radar.id, streamUrl)
+                launchAisEviction()
 
             } catch (e: CancellationException) {
                 throw e  // Always propagate cancellation
@@ -262,6 +278,7 @@ class RadarRepository(
                 val streamUrl = baseUrl.replace("http://", "ws://")
                     .replace("https://", "wss://") + "/signalk/v1/stream"
                 launchControlStream(radar.id, streamUrl)
+                launchAisEviction()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -277,10 +294,12 @@ class RadarRepository(
         retryJob?.cancel()
         activeStreamJob?.cancel()
         activeSpokeJob?.cancel()
+        aisEvictionJob?.cancel()
         connectJob = null
         retryJob = null
         activeStreamJob = null
         activeSpokeJob = null
+        aisEvictionJob = null
         currentRadarId = null
         _uiState.value = RadarUiState.Loading
         RadarInfoHolder.clear()
@@ -430,25 +449,15 @@ class RadarRepository(
                             consecutiveFailures = 0
                             _spokeFlow.tryEmit(spoke)
 
-                            // Extract heading from spoke data (same logic as webapp):
-                            // heading = (bearing + spokesPerRevolution - angle) % spokesPerRevolution
-                            val connState = _uiState.value as? RadarUiState.Connected
-                            val hasNavUpdate = spoke.bearing != null || spoke.lat != null
-                            if (hasNavUpdate && connState != null) {
-                                var headingDeg: Float? = null
-                                if (spoke.bearing != null) {
-                                    val spokes = connState.capabilities.spokesPerRevolution
-                                    val headingSpoke = (spoke.bearing + spokes - spoke.angle) % spokes
-                                    headingDeg = (headingSpoke.toFloat() / spokes) * 360f
-                                }
-                                val existing = connState.navigationData
-                                val headingChanged = headingDeg != null &&
-                                    (existing?.headingDeg == null || Math.abs(headingDeg - (existing.headingDeg)) > 0.5f)
-                                val posChanged = spoke.lat != null &&
-                                    (existing?.latDeg == null || Math.abs(spoke.lat - (existing.latDeg)) > 0.00001)
-                                if (headingChanged || posChanged) {
+                            // Update position from spoke metadata if available.
+                            // Heading is provided exclusively by the SignalK stream (navigation.*).
+                            if (spoke.lat != null) {
+                                val existing = (_uiState.value as? RadarUiState.Connected)?.navigationData
+                                val posChanged = existing?.latDeg == null ||
+                                    Math.abs(spoke.lat - existing.latDeg) > 0.00001
+                                if (posChanged) {
                                     updateNavigationData(NavigationData(
-                                        headingDeg = headingDeg,
+                                        headingDeg = null,
                                         sogKnots = null,
                                         cogDeg = null,
                                         latDeg = spoke.lat,
@@ -512,6 +521,7 @@ class RadarRepository(
                                 is StreamUpdate.Control -> applyControlUpdate(radarId, message.update)
                                 is StreamUpdate.Navigation -> updateNavigationData(message.data)
                                 is StreamUpdate.Target -> applyTargetUpdate(message)
+                                is StreamUpdate.AisVessel -> applyAisUpdate(message)
                             }
                         }
                     // Flow completed normally (server closed connection — e.g. radar power cycle).
@@ -574,6 +584,97 @@ class RadarRepository(
         android.util.Log.d("RadarRepository",
             "Target ${msg.targetId}: ${msg.target?.status ?: "removed"}, " +
             "total=${newTargets.size}")
+    }
+
+    /**
+     * Apply an incremental AIS vessel delta to [RadarUiState.Connected.aisTargets].
+     *
+     * - If [msg.update.isLost] is true the vessel is removed.
+     * - Otherwise, the existing [AisTarget] is merged with the new delta values so that
+     *   a partial update (e.g. position only) does not clobber already-known name/COG.
+     * - Own-ship echo suppression: targets within [AIS_OWN_SHIP_RADIUS_M] of the own-ship
+     *   position are silently discarded.
+     */
+    private fun applyAisUpdate(msg: StreamUpdate.AisVessel) {
+        val state = _uiState.value as? RadarUiState.Connected ?: return
+        val upd = msg.update
+
+        if (upd.isLost) {
+            _uiState.value = state.copy(aisTargets = state.aisTargets - msg.mmsi)
+            android.util.Log.d("RadarRepository", "AIS ${msg.mmsi}: removed (lost)")
+            return
+        }
+
+        // Own-ship proximity suppression (75 m equirectangular approximation)
+        val ownLat = state.navigationData?.latDeg
+        val ownLon = state.navigationData?.lonDeg
+        val targetLat = upd.lat ?: state.aisTargets[msg.mmsi]?.lat
+        val targetLon = upd.lon ?: state.aisTargets[msg.mmsi]?.lon
+        if (ownLat != null && ownLon != null && targetLat != null && targetLon != null) {
+            val dLatM = (targetLat - ownLat) * METERS_PER_DEG_LAT
+            val dLonM = (targetLon - ownLon) * METERS_PER_DEG_LAT *
+                Math.cos(Math.toRadians(ownLat))
+            val distM = sqrt(dLatM * dLatM + dLonM * dLonM)
+            if (distM < AIS_OWN_SHIP_RADIUS_M) {
+                android.util.Log.d("RadarRepository",
+                    "AIS ${msg.mmsi}: suppressed (own-ship echo, dist=${distM.toInt()}m)")
+                return
+            }
+        }
+
+        // Merge delta into existing target (or create new if first sighting)
+        val existing = state.aisTargets[msg.mmsi]
+        val merged = if (existing == null) {
+            // Need at least a position to create a target
+            val lat = upd.lat ?: return
+            val lon = upd.lon ?: return
+            AisTarget(
+                mmsi = msg.mmsi,
+                name = upd.name,
+                lat = lat,
+                lon = lon,
+                cogRad = upd.cogRad,
+                sogMs = upd.sogMs,
+                headingRad = upd.headingRad,
+                lastUpdateMs = System.currentTimeMillis(),
+            )
+        } else {
+            existing.copy(
+                name = upd.name ?: existing.name,
+                lat = upd.lat ?: existing.lat,
+                lon = upd.lon ?: existing.lon,
+                cogRad = upd.cogRad ?: existing.cogRad,
+                sogMs = upd.sogMs ?: existing.sogMs,
+                headingRad = upd.headingRad ?: existing.headingRad,
+                lastUpdateMs = System.currentTimeMillis(),
+            )
+        }
+
+        _uiState.value = state.copy(aisTargets = state.aisTargets + (msg.mmsi to merged))
+        android.util.Log.d("RadarRepository",
+            "AIS ${msg.mmsi} (${merged.name ?: "unknown"}): " +
+            "lat=${merged.lat}, lon=${merged.lon}, total=${state.aisTargets.size + 1}")
+    }
+
+    /**
+     * Periodically removes AIS targets that have not been updated within [AIS_STALE_MS].
+     * Runs on a [AIS_EVICTION_INTERVAL_MS] tick for as long as the repository is connected.
+     */
+    private fun launchAisEviction() {
+        aisEvictionJob?.cancel()
+        aisEvictionJob = scope.launch {
+            while (isActive) {
+                delay(AIS_EVICTION_INTERVAL_MS)
+                val state = _uiState.value as? RadarUiState.Connected ?: continue
+                val now = System.currentTimeMillis()
+                val stale = state.aisTargets.filter { (_, t) -> now - t.lastUpdateMs > AIS_STALE_MS }
+                if (stale.isNotEmpty()) {
+                    _uiState.value = state.copy(aisTargets = state.aisTargets - stale.keys)
+                    android.util.Log.d("RadarRepository",
+                        "AIS eviction: removed ${stale.size} stale targets")
+                }
+            }
+        }
     }
 
     /**

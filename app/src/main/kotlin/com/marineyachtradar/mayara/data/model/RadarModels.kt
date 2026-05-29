@@ -184,6 +184,8 @@ sealed interface RadarUiState {
         val navigationData: NavigationData?,
         val connectionLabel: String = "",
         val targets: Map<Long, ArpaTarget> = emptyMap(),
+        /** AIS targets keyed by MMSI string. Updated from the SignalK v1/stream. */
+        val aisTargets: Map<String, AisTarget> = emptyMap(),
     ) : RadarUiState
 
     /** Server unreachable or fatal error. */

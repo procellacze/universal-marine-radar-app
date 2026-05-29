@@ -157,6 +157,11 @@ class RadarViewModel(application: Application) : AndroidViewModel(application) {
         .map { (it as? RadarUiState.Connected)?.targets ?: emptyMap() }
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyMap())
 
+    /** AIS targets derived from [uiState]. */
+    val aisTargets: StateFlow<Map<String, com.marineyachtradar.mayara.data.model.AisTarget>> = uiState
+        .map { (it as? RadarUiState.Connected)?.aisTargets ?: emptyMap() }
+        .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyMap())
+
     /** All radars discovered on the connected server. */
     val availableRadars: StateFlow<List<com.marineyachtradar.mayara.data.model.RadarInfo>> = repository.availableRadars
 
