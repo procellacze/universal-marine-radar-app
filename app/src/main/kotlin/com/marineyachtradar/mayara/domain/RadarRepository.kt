@@ -48,10 +48,7 @@ private const val AIS_STALE_MS = 180_000L
 /** Interval for the AIS staleness-eviction sweep. */
 private const val AIS_EVICTION_INTERVAL_MS = 30_000L
 
-/** Own-ship echo suppression radius for AIS (75 m). */
-private const val AIS_OWN_SHIP_RADIUS_M = 75.0
-
-/** Approx. metres per degree of latitude (close enough for 75 m proximity filter). */
+/** Approx. metres per degree of latitude (close enough for range-based proximity filter). */
 private const val METERS_PER_DEG_LAT = 111_320.0
 
 /** Compute exponential backoff delay: 1s, 2s, 4s, 8s, … capped at [MAX_BACKOFF_MS]. */
@@ -592,8 +589,9 @@ class RadarRepository(
      * - If [msg.update.isLost] is true the vessel is removed.
      * - Otherwise, the existing [AisTarget] is merged with the new delta values so that
      *   a partial update (e.g. position only) does not clobber already-known name/COG.
-     * - Own-ship echo suppression: targets within [AIS_OWN_SHIP_RADIUS_M] of the own-ship
-     *   position are silently discarded.
+     * - Own-ship proximity suppression: targets within 1/4 of the first range ring
+     *   (= currentRange / 16) are discarded — scales with zoom so close ranges filter
+     *   GPS noise only, while far ranges suppress indistinguishable centre echoes.
      */
     private fun applyAisUpdate(msg: StreamUpdate.AisVessel) {
         val state = _uiState.value as? RadarUiState.Connected ?: return
@@ -605,19 +603,24 @@ class RadarRepository(
             return
         }
 
-        // Own-ship proximity suppression (75 m equirectangular approximation)
+        // Own-ship proximity suppression: 1/4 of the first range ring (= currentRange / 16).
+        // The first ring is drawn at 25 % of the display range; suppressing within 1/4 of that
+        // filters GPS-noise duplicates of own ship without hiding real nearby vessels.
         val ownLat = state.navigationData?.latDeg
         val ownLon = state.navigationData?.lonDeg
         val targetLat = upd.lat ?: state.aisTargets[msg.mmsi]?.lat
         val targetLon = upd.lon ?: state.aisTargets[msg.mmsi]?.lon
         if (ownLat != null && ownLon != null && targetLat != null && targetLon != null) {
+            val currentRangeM = state.capabilities.ranges.getOrNull(state.currentRangeIndex)
+                ?.toDouble() ?: 926.0  // fallback: 1/2 NM
+            val suppressionRadius = currentRangeM / 16.0  // 1/4 of first ring (range/4/4)
             val dLatM = (targetLat - ownLat) * METERS_PER_DEG_LAT
             val dLonM = (targetLon - ownLon) * METERS_PER_DEG_LAT *
                 Math.cos(Math.toRadians(ownLat))
             val distM = sqrt(dLatM * dLatM + dLonM * dLonM)
-            if (distM < AIS_OWN_SHIP_RADIUS_M) {
+            if (distM < suppressionRadius) {
                 android.util.Log.d("RadarRepository",
-                    "AIS ${msg.mmsi}: suppressed (own-ship echo, dist=${distM.toInt()}m)")
+                    "AIS ${msg.mmsi}: suppressed (own-ship echo, dist=${distM.toInt()}m, threshold=${suppressionRadius.toInt()}m)")
                 return
             }
         }
