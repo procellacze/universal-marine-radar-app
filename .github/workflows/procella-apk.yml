@@ -1,1 +1,55 @@
+name: PROCELLA Radar APK
 
+'on': [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          sdkmanager 'platforms;android-34' 'ndk;26.1.10909125'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: Build radar library
+        run: bash scripts/build_jni.sh
+
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Verify native radar library
+        run: |
+          unzip -p app/build/outputs/apk/debug/app-debug.apk lib/arm64-v8a/libradar.so > /tmp/libradar.so
+          test -s /tmp/libradar.so
+          file /tmp/libradar.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PROCELLA-RADAR-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+          
